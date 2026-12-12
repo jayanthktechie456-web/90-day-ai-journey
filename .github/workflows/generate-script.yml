@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  GEMINI_MODEL: gemini-2.5-flash
+  GEMINI_MODEL: auto
 
 jobs:
   generate:
@@ -61,6 +61,7 @@ jobs:
           import datetime
           import json
           import os
+          import re
           import sys
           import time
           from pathlib import Path
@@ -71,7 +72,47 @@ jobs:
               print("ERROR: GEMINI_API_KEY secret is missing. Add it in Repo Settings -> Secrets -> Actions.")
               sys.exit(1)
 
-          model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+          preferred_model = os.environ.get("GEMINI_MODEL", "auto").strip()
+
+          def get_candidate_models(key: str, preferred: str) -> list[str]:
+              list_url = f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key={key}"
+              r = requests.get(list_url, timeout=30)
+              if not r.ok:
+                  print(f"ERROR listing models ({r.status_code}): {r.text}")
+                  sys.exit(1)
+
+              available = [
+                  m["name"].removeprefix("models/")
+                  for m in r.json().get("models", [])
+                  if "generateContent" in m.get("supportedGenerationMethods", [])
+              ]
+
+              blocked = ("tts", "image", "audio", "live", "native", "robotics", "computer", "embed", "aqa", "vision")
+              flash_models = [
+                  name for name in available
+                  if name.startswith("gemini-")
+                  and "flash" in name
+                  and not any(b in name for b in blocked)
+              ]
+
+              def rank(name: str):
+                  m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+                  ver = float(m.group(1)) if m else 0.0
+                  is_stable = 1 if ("preview" not in name and "exp" not in name) else 0
+                  not_lite = 1 if "lite" not in name else 0
+                  is_latest = 1 if "latest" in name else 0
+                  return (ver, is_stable, not_lite, is_latest, name)
+
+              ranked = sorted(flash_models, key=rank, reverse=True)
+              if preferred and preferred != "auto" and preferred in available:
+                  ranked = [preferred] + [m for m in ranked if m != preferred]
+
+              print("Detected usable Gemini Flash models:", ranked[:8])
+              if not ranked:
+                  print("All generateContent models on this key:", available[:15])
+                  sys.exit(1)
+              return ranked
+
           topics = [
               "Why Java Strings are immutable and how the String Pool saves memory",
               "HashMap vs ConcurrentHashMap: what breaks under multithreading",
@@ -111,7 +152,7 @@ jobs:
               "contents": [{"parts": [{"text": prompt.strip()}]}],
               "generationConfig": {
                   "temperature": 0.7,
-                  "maxOutputTokens": 900,
+                  "maxOutputTokens": 2048,
                   "responseMimeType": "application/json",
                   "responseSchema": {
                       "type": "OBJECT",
@@ -138,38 +179,73 @@ jobs:
           }
 
           Path("output/request.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-          url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+          candidates = get_candidate_models(api_key, preferred_model)
 
           parsed = None
-          for attempt in range(1, 4):
-              resp = requests.post(url, json=payload, timeout=60)
-              resp.raise_for_status()
-              data = resp.json()
-              Path("output/response.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+          for model in candidates[:4]:
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+              print(f"Trying model: {model}")
 
-              candidate = data["candidates"][0]
-              finish_reason = candidate.get("finishReason", "")
-              raw_text = candidate["content"]["parts"][0]["text"]
+              for attempt in range(1, 4):
+                  try:
+                      resp = requests.post(url, json=payload, timeout=60)
+                  except requests.RequestException as exc:
+                      wait = 2 ** attempt
+                      print(f"  Attempt {attempt} network error: {exc} (retrying in {wait}s)")
+                      time.sleep(wait)
+                      continue
 
-              if finish_reason != "STOP":
-                  print(f"Attempt {attempt}: truncated (finishReason={finish_reason}), retrying...")
+                  if resp.status_code == 404:
+                      print(f"  Model {model} returned 404: {resp.text[:300]}")
+                      break
+
+                  if resp.status_code in (429, 500, 502, 503, 504):
+                      wait = 3 * (2 ** (attempt - 1))
+                      print(f"  Attempt {attempt} HTTP {resp.status_code}: {resp.text[:300]} (retrying in {wait}s)")
+                      time.sleep(wait)
+                      continue
+
+                  if not resp.ok:
+                      print(f"  HTTP {resp.status_code} on {model}: {resp.text[:500]}")
+                      break
+
+                  data = resp.json()
+                  Path("output/response.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+                  candidate = data.get("candidates", [{}])[0]
+                  finish_reason = candidate.get("finishReason", "")
+                  parts = candidate.get("content", {}).get("parts", [])
+                  raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+
+                  if finish_reason != "STOP" or not raw_text.strip():
+                      print(f"  Attempt {attempt}: incomplete output (finishReason={finish_reason}), retrying...")
+                      time.sleep(2)
+                      continue
+
+                  try:
+                      obj = json.loads(raw_text)
+                  except json.JSONDecodeError as exc:
+                      print(f"  Attempt {attempt}: invalid JSON ({exc}), retrying...")
+                      time.sleep(2)
+                      continue
+
+                  words = obj.get("narration", "").split()
+                  slides = obj.get("slides", [])
+                  print(f"  Attempt {attempt}: model={model}, finishReason=STOP, words={len(words)}, slides={len(slides)}")
+
+                  if 75 <= len(words) <= 130 and len(slides) >= 4:
+                      obj["slides"] = slides[:4]
+                      parsed = obj
+                      break
+
+                  print("  Word count or slide count out of range, retrying...")
                   time.sleep(2)
-                  continue
 
-              obj = json.loads(raw_text)
-              words = obj["narration"].split()
-              print(f"Attempt {attempt}: finishReason=STOP, word_count={len(words)}, slides={len(obj['slides'])}")
-
-              if 75 <= len(words) <= 130 and len(obj["slides"]) >= 4:
-                  obj["slides"] = obj["slides"][:4]
-                  parsed = obj
+              if parsed:
                   break
 
-              print("Length or slide count out of range, retrying...")
-              time.sleep(2)
-
           if not parsed:
-              print("ERROR: Failed to produce a clean, complete script after 3 attempts.")
+              print("ERROR: Failed to produce a clean, complete script across candidate models.")
               sys.exit(1)
 
           Path("output/script_data.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
@@ -287,7 +363,6 @@ jobs:
               end = group[-1]["end"]
               if idx + 1 < len(chunks):
                   next_start = chunks[idx + 1][0]["start"]
-                  # Close tiny silence gaps smoothly without overlapping
                   end = min(next_start, end + 0.18)
               else:
                   end = min(duration, end + 0.25)
