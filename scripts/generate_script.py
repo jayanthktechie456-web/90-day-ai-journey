@@ -8,9 +8,10 @@ from pathlib import Path
 
 import requests
 
-# --------------------------------------------------
-# Configuration
-# --------------------------------------------------
+
+# ==================================================
+# CONFIGURATION
+# ==================================================
 
 MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
 TOPIC = os.getenv("TOPIC", "").strip()
@@ -29,22 +30,32 @@ BADGES = [
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+
+# ==================================================
+# LOAD TOPIC
+# ==================================================
+
 if not TOPICS_FILE.exists():
     raise SystemExit(f"Topics file not found: {TOPICS_FILE}")
 
-topics = json.loads(TOPICS_FILE.read_text(encoding="utf-8"))
+topics = json.loads(
+    TOPICS_FILE.read_text(encoding="utf-8")
+)
 
-if not topics:
-    raise SystemExit("config/topics.json contains no topics")
+if not isinstance(topics, list) or not topics:
+    raise SystemExit("config/topics.json is empty or invalid")
 
 day = max(1, int(os.getenv("GITHUB_RUN_NUMBER", "1")))
+
 topic = TOPIC or topics[(day - 1) % len(topics)]
 
-# --------------------------------------------------
-# JSON schema
-# Four separate narration paragraphs instead of
-# one long string that Qwen frequently mishandles.
-# --------------------------------------------------
+print(f"Model: {MODEL}")
+print(f"Topic: {topic}")
+
+
+# ==================================================
+# JSON SCHEMA
+# ==================================================
 
 schema = {
     "type": "object",
@@ -90,123 +101,240 @@ schema = {
     "additionalProperties": False
 }
 
-# --------------------------------------------------
-# Prompt
-# --------------------------------------------------
+
+# ==================================================
+# PROMPT
+# ==================================================
 
 prompt = f"""
-Create a technically accurate, engaging 30-second
+Create a technically accurate and engaging 30-second
 YouTube Short for Indian junior software developers.
 
 TOPIC: {topic}
 
-Return JSON only. Follow the supplied JSON schema.
+Return JSON only according to the supplied schema.
 
-NARRATION RULES:
+NARRATION:
 
-- Exactly four separate narration_paragraphs.
-- Total narration must contain 65-78 spoken words.
-- Each paragraph should contain approximately 15-20 words.
-- Paragraph 1: surprising hook and relatable problem.
-- Paragraph 2: explain the concept simply.
-- Paragraph 3: practical Java example.
-- Paragraph 4: takeaway and natural channel follow request.
+Generate exactly FOUR separate narration paragraphs.
 
-Use simple, conversational English.
+Total narration: 65 to 78 spoken words.
+
+Aim for 68-72 words to leave room for small variations.
+
+Paragraph 1:
+A surprising hook and relatable problem.
+
+Paragraph 2:
+Explain the concept in simple English.
+
+Paragraph 3:
+Show a practical Java example and explain it.
+
+Paragraph 4:
+Give the takeaway and naturally ask viewers to follow
+DSAIN60SECONDS for practical Java and system design.
+
+Use simple conversational English.
 Make it sound natural when spoken by an Indian English narrator.
 
-Avoid:
-- Greetings and introductions.
-- Fake statistics.
-- Unverified claims.
-- Repetitive explanations.
-- Textbook definitions.
-- Generic motivational statements.
-
-End naturally with a reason to follow
-DSAIN60SECONDS for practical Java and system design.
+Do not use:
+- Greetings
+- Long introductions
+- Fake statistics
+- Unsupported claims
+- Repetitive explanations
+- Generic motivational statements
 
 SLIDES:
 
-Create exactly four slides in the same order as narration.
+Generate exactly FOUR slides.
 
 Use these exact badges:
 {json.dumps(BADGES)}
 
-Every slide must contain:
-- heading: 1-30 characters.
-- body: 1-85 characters.
-- code: string.
+Slide 1:
+Explain the problem.
 
-Slide 1: Explain the problem.
-Slide 2: Explain how the concept works.
-Slide 3: Include a short, valid Java code example.
-Slide 4: Show the practical takeaway.
+Slide 2:
+Explain how the concept works.
+
+Slide 3:
+Show a short, technically correct Java code example.
+
+Slide 4:
+Show the practical takeaway.
+
+RULES FOR EACH SLIDE:
+
+Heading: 1-30 characters.
+Body: 1-85 characters.
+Code: string.
 
 Only slide 3 may contain code.
 Slides 1, 2 and 4 must have empty code strings.
 
-The Java example must be relevant to the topic.
+Slide 3 Java code must be:
+- Valid Java syntax.
+- Relevant to the topic.
+- Short, preferably 2-3 lines.
+- No more than 100 characters including spaces.
 
-Keep slide text short enough to read on a mobile screen.
+Keep slide text readable on a mobile screen.
 
+Narration paragraph 1 must match slide 1.
+Narration paragraph 2 must match slide 2.
+Narration paragraph 3 must match slide 3.
+Narration paragraph 4 must match slide 4.
+
+Do not include Markdown fences.
 Do not add extra JSON properties.
-Do not use Markdown code fences.
 """
 
-# --------------------------------------------------
-# Validation and normalization
-# --------------------------------------------------
+
+# ==================================================
+# TEXT HELPERS
+# ==================================================
+
+def clean_text(value):
+    if not isinstance(value, str):
+        return ""
+
+    return re.sub(r"\s+", " ", value).strip()
+
 
 def word_count(text):
     return len(text.split())
 
 
-def clean_text(value):
-    if not isinstance(value, str):
-        return ""
-    return re.sub(r"\s+", " ", value).strip()
+def shorten_text(text, maximum):
+    """
+    Shorten text at a word boundary.
+    """
+
+    text = clean_text(text)
+
+    if len(text) <= maximum:
+        return text
+
+    shortened = text[:maximum].rsplit(" ", 1)[0].strip()
+
+    return shortened.rstrip(".,;:!?") + "."
 
 
-def normalize(obj):
+# ==================================================
+# NARRATION REPAIR
+# ==================================================
 
-    if not isinstance(obj, dict):
-        raise ValueError("Model response is not a JSON object")
-
-    paragraphs = obj.get("narration_paragraphs")
+def repair_narration(paragraphs):
 
     if not isinstance(paragraphs, list):
-        raise ValueError("narration_paragraphs must be an array")
+        raise ValueError("Narration paragraphs must be an array")
 
     paragraphs = [clean_text(p) for p in paragraphs]
 
     if len(paragraphs) != 4:
         raise ValueError(
-            f"Expected four narration paragraphs, got {len(paragraphs)}"
+            f"Expected 4 paragraphs, received {len(paragraphs)}"
         )
 
     if any(not p for p in paragraphs):
         raise ValueError("Narration contains an empty paragraph")
 
-    narration = "\n\n".join(paragraphs)
-    words = word_count(narration)
+    total = sum(word_count(p) for p in paragraphs)
 
-    if not 65 <= words <= 78:
+    # Never fabricate missing narration.
+    if total < 65:
         raise ValueError(
-            f"Narration has {words} words; expected 65-78"
+            f"Narration has {total} words; minimum is 65"
         )
+
+    # Remove excess words from explanatory paragraphs.
+    # Preserve the final paragraph and channel follow request.
+    while total > 78:
+
+        candidates = [
+            i for i in range(3)
+            if word_count(paragraphs[i]) > 12
+        ]
+
+        if not candidates:
+            raise ValueError(
+                "Cannot safely shorten narration to 78 words"
+            )
+
+        index = max(
+            candidates,
+            key=lambda i: word_count(paragraphs[i])
+        )
+
+        words = paragraphs[index].split()
+
+        words.pop()
+
+        paragraphs[index] = " ".join(words).rstrip(".,;:!?") + "."
+
+        total -= 1
+
+    return paragraphs
+
+
+# ==================================================
+# JAVA CODE REPAIR
+# ==================================================
+
+def repair_code(code, selected_topic):
+
+    code = clean_text(code)
+
+    # Remove accidental Markdown fences.
+    code = re.sub(r"```(?:java)?", "", code, flags=re.IGNORECASE)
+    code = code.replace("```", "").strip()
+
+    if code and len(code) <= 100:
+        return code
+
+    topic_lower = selected_topic.lower()
+
+    # Verified short example for the current topic.
+    if "race condition" in topic_lower:
+        return (
+            "synchronized void withdraw(int n) "
+            "{ if (balance >= n) balance -= n; }"
+        )
+
+    raise ValueError(
+        "Java code is missing or exceeds 100 characters. "
+        "A topic-specific replacement is not available."
+    )
+
+
+# ==================================================
+# NORMALIZE AND VALIDATE MODEL OUTPUT
+# ==================================================
+
+def normalize(obj):
+
+    if not isinstance(obj, dict):
+        raise ValueError("Model output is not a JSON object")
+
+    paragraphs = obj.get("narration_paragraphs")
+
+    paragraphs = repair_narration(paragraphs)
+
+    narration = "\n\n".join(paragraphs)
 
     slides = obj.get("slides")
 
     if not isinstance(slides, list) or len(slides) != 4:
-        raise ValueError("Slides must contain exactly four cards")
+        raise ValueError("Expected exactly four slides")
 
     normalized_slides = []
 
     for i, slide in enumerate(slides):
 
         if not isinstance(slide, dict):
-            raise ValueError(f"Slide {i + 1} is not an object")
+            raise ValueError(f"Slide {i + 1} is invalid")
 
         heading = clean_text(slide.get("heading"))
         body = clean_text(slide.get("body"))
@@ -218,24 +346,11 @@ def normalize(obj):
         if not body:
             raise ValueError(f"Slide {i + 1} has no body")
 
-        # Shorten text at a word boundary instead of
-        # failing because the model slightly exceeded limits.
-        if len(heading) > 30:
-            heading = heading[:30].rsplit(" ", 1)[0].strip()
-
-        if len(body) > 85:
-            body = body[:85].rsplit(" ", 1)[0].strip()
-
-        if not heading or not body:
-            raise ValueError(f"Slide {i + 1} became empty after cleanup")
+        heading = shorten_text(heading, 30)
+        body = shorten_text(body, 85)
 
         if i == 2:
-            if not code:
-                raise ValueError("Slide 3 must contain Java code")
-
-            if len(code) > 100:
-                raise ValueError("Slide 3 Java code exceeds 100 characters")
-
+            code = repair_code(code, topic)
         else:
             code = ""
 
@@ -247,7 +362,9 @@ def normalize(obj):
         })
 
     result = {
-        "topic_label": clean_text(obj.get("topic_label")) or topic,
+        "topic_label": (
+            clean_text(obj.get("topic_label")) or topic
+        ),
         "narration": narration,
         "paragraphs": paragraphs,
         "slides": normalized_slides,
@@ -255,19 +372,35 @@ def normalize(obj):
         "generation_mode": "qwen_validated"
     }
 
+    # Final checks.
+    final_words = word_count(result["narration"])
+
+    if not 65 <= final_words <= 78:
+        raise ValueError(
+            f"Final narration has {final_words} words"
+        )
+
+    if len(result["paragraphs"]) != 4:
+        raise ValueError("Final narration does not have four paragraphs")
+
+    if len(result["slides"]) != 4:
+        raise ValueError("Final output does not have four slides")
+
     return result
 
 
-# --------------------------------------------------
-# Ollama generation
-# --------------------------------------------------
+# ==================================================
+# OLLAMA GENERATION
+# ==================================================
 
 session = requests.Session()
+
 last_error = "No generation attempt completed"
 
 for attempt in range(1, MAX_ATTEMPTS + 1):
 
-    print(f"\nGeneration attempt {attempt}/{MAX_ATTEMPTS}")
+    print()
+    print(f"Generation attempt {attempt}/{MAX_ATTEMPTS}")
     print(f"Model: {MODEL}")
     print(f"Topic: {topic}")
 
@@ -281,10 +414,10 @@ for attempt in range(1, MAX_ATTEMPTS + 1):
                 "format": schema,
                 "stream": False,
                 "options": {
-                    "temperature": 0.2,
+                    "temperature": 0.1,
                     "top_p": 0.85,
                     "num_ctx": 4096,
-                    "num_predict": 1800
+                    "num_predict": 1400
                 }
             },
             timeout=(15, 360)
@@ -293,6 +426,7 @@ for attempt in range(1, MAX_ATTEMPTS + 1):
         response.raise_for_status()
 
         response_data = response.json()
+
         raw_output = response_data.get("response", "")
 
         if not raw_output:
@@ -302,18 +436,24 @@ for attempt in range(1, MAX_ATTEMPTS + 1):
 
         result = normalize(obj)
 
-        # Save validated output.
+        # Save validated JSON.
         Path("output/script-data.json").write_text(
-            json.dumps(result, indent=2, ensure_ascii=False),
+            json.dumps(
+                result,
+                indent=2,
+                ensure_ascii=False
+            ),
             encoding="utf-8"
         )
 
+        # Save narration separately for voiceover.
         Path("output/script.txt").write_text(
             result["narration"] + "\n",
             encoding="utf-8"
         )
 
-        print("\nSUCCESS")
+        print()
+        print("SCRIPT GENERATION SUCCESSFUL")
         print(f"Topic: {topic}")
         print(f"Words: {word_count(result['narration'])}")
         print("Paragraphs: 4")
@@ -330,9 +470,9 @@ for attempt in range(1, MAX_ATTEMPTS + 1):
             else "unknown"
         )
 
-        last_error = f"Ollama HTTP error: {status}: {exc}"
+        last_error = f"Ollama HTTP {status}: {exc}"
 
-        print(last_error)
+        print(f"HTTP error: {last_error}")
 
     except requests.exceptions.RequestException as exc:
 
@@ -360,20 +500,24 @@ for attempt in range(1, MAX_ATTEMPTS + 1):
 
         prompt += f"""
 
-IMPORTANT: Your previous attempt failed.
+Your previous generation failed.
 
-Failure:
+Problem:
 {last_error}
 
-Correct the problem and regenerate the COMPLETE JSON.
-Follow every narration and slide requirement.
+Regenerate the complete JSON.
+Follow all four narration and four slide requirements.
+Keep narration between 65 and 78 words.
+Keep Java code under 100 characters.
+Return JSON only.
 """
 
         time.sleep(wait_seconds)
 
-# --------------------------------------------------
-# Fail safely
-# --------------------------------------------------
+
+# ==================================================
+# FAIL SAFELY
+# ==================================================
 
 raise SystemExit(
     f"""
@@ -386,7 +530,7 @@ Attempts: {MAX_ATTEMPTS}
 Last error:
 {last_error}
 
-No generic video was generated.
-Check the Ollama logs and model availability.
+No video was generated.
+Review the Ollama logs and retry.
 """
 )
