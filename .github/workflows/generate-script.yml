@@ -75,4 +75,63 @@ jobs:
           preferred_model = os.environ.get("GEMINI_MODEL", "auto").strip()
 
           def get_candidate_models(key: str, preferred: str) -> list[str]:
-              list_url = f"
+              list_url = f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key={key}"
+              r = requests.get(list_url, timeout=30)
+              if not r.ok:
+                  print(f"ERROR listing models ({r.status_code}): {r.text}")
+                  sys.exit(1)
+
+              available = [
+                  m["name"].removeprefix("models/")
+                  for m in r.json().get("models", [])
+                  if "generateContent" in m.get("supportedGenerationMethods", [])
+              ]
+
+              blocked = ("tts", "image", "audio", "live", "native", "robotics", "computer", "embed", "aqa", "vision")
+              flash_models = [
+                  name for name in available
+                  if name.startswith("gemini-")
+                  and "flash" in name
+                  and not any(b in name for b in blocked)
+              ]
+
+              def rank(name: str):
+                  m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+                  ver = float(m.group(1)) if m else 0.0
+                  is_stable = 1 if ("preview" not in name and "exp" not in name) else 0
+                  is_lite = 1 if "lite" in name else 0
+                  return (is_stable, is_lite, ver, name)
+
+              ranked = sorted(flash_models, key=rank, reverse=True)
+              if preferred and preferred != "auto" and preferred in available:
+                  ranked = [preferred] + [m for m in ranked if m != preferred]
+
+              print("Detected usable Gemini Flash models:", ranked[:8])
+              if not ranked:
+                  print("All generateContent models on this key:", available[:15])
+                  sys.exit(1)
+              return ranked
+
+          topics = [
+              "Why Java Strings are immutable and how the String Pool saves memory",
+              "HashMap vs ConcurrentHashMap: what breaks under multithreading",
+              "How Spring Boot @Transactional silently fails on self-invocation",
+              "Two Pointers vs Sliding Window in DSA interviews",
+              "Why microservices fail without an API Gateway and Circuit Breaker",
+              "Java 8 Streams: why intermediate operations are lazy",
+              "Database indexing: why an index speeds up reads but slows down writes",
+              "How REST idempotency prevents duplicate payment charges",
+          ]
+
+          day_index = (datetime.datetime.now(datetime.timezone.utc).timetuple().tm_yday - 1) % len(topics)
+          chosen_topic = os.environ.get("INPUT_TOPIC", "").strip() or topics[day_index]
+
+          prompt = (
+              "You are a senior software engineer in India explaining one practical concept to a college fresher or junior developer in crisp, conversational English.\n\n"
+              f"Exact Topic: {chosen_topic}\n\n"
+              "Return ONLY valid JSON matching the schema with:\n"
+              '1. "topic_label": short 3-5 word header (e.g., "Java String Immutability").\n'
+              '2. "narration": strictly 85 to 105 words (~35 to 42 seconds spoken).\n'
+              '   - Sentence 1 must be a direct curiosity hook (NO greetings like "Hey there" or "Hello everyone").\n'
+              "   - Explain the single concept clearly with one real-world software engineering example (never toys or kids analogies).\n"
+              "   - Use short natural
