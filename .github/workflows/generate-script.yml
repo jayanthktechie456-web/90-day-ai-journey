@@ -1,16 +1,31 @@
-
 name: Generate Daily AI Script and YouTube Short
 
 on:
   workflow_dispatch:
+    inputs:
+      topic:
+        description: "Optional single topic (leave blank to auto-pick from the daily rotation)"
+        required: false
+        default: ""
+      voice:
+        description: "Indian English Edge-TTS voice"
+        required: false
+        default: "en-IN-PrabhatNeural"
+        type: choice
+        options:
+          - en-IN-PrabhatNeural
+          - en-IN-NeerjaNeural
 
 permissions:
   contents: read
 
+env:
+  GEMINI_MODEL: gemini-2.5-flash
+
 jobs:
   generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -19,282 +34,236 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            git \
-            cmake \
-            build-essential \
-            curl \
-            jq \
-            python3 \
-            python3-venv \
-            ffmpeg \
-            fonts-dejavu-core
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
-      # ----------------------------------------------------
-      # 1. Download the Qwen model
-      # ----------------------------------------------------
-      - name: Download Qwen model
+      - name: Set up Python and install packages
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python libraries
         run: |
-          mkdir -p models output
-
-          curl -L --fail --retry 3 \
-            "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" \
-            -o models/qwen.gguf
-
-          ls -lh models/qwen.gguf
+          python -m pip install --upgrade pip
+          pip install requests edge-tts pillow
 
       # ----------------------------------------------------
-      # 2. Build llama.cpp
+      # 1. Generate structured developer script + 4 slide cards
       # ----------------------------------------------------
-      - name: Build llama.cpp
+      - name: Generate script and slides with Gemini Free Tier
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_TOPIC: ${{ inputs.topic }}
         run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
-          cmake -S llama.cpp -B llama.cpp/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_NATIVE=OFF
+          set -euo pipefail
+          mkdir -p output
 
-          cmake --build llama.cpp/build \
-            --config Release \
-            --target llama-server \
-            -j 2
+          python - <<'PY'
+          import datetime
+          import json
+          import os
+          import sys
+          import time
+          from pathlib import Path
+          import requests
+
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if not api_key:
+              print("ERROR: GEMINI_API_KEY secret is missing. Add it in Repo Settings -> Secrets -> Actions.")
+              sys.exit(1)
+
+          model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+          topics = [
+              "Why Java Strings are immutable and how the String Pool saves memory",
+              "HashMap vs ConcurrentHashMap: what breaks under multithreading",
+              "How Spring Boot @Transactional silently fails on self-invocation",
+              "Two Pointers vs Sliding Window in DSA interviews",
+              "Why microservices fail without an API Gateway and Circuit Breaker",
+              "Java 8 Streams: why intermediate operations are lazy",
+              "Database indexing: why an index speeds up reads but slows down writes",
+              "How REST idempotency prevents duplicate payment charges",
+          ]
+
+          day_index = (datetime.datetime.now(datetime.timezone.utc).timetuple().tm_yday - 1) % len(topics)
+          chosen_topic = os.environ.get("INPUT_TOPIC", "").strip() or topics[day_index]
+
+          prompt = f"""
+          You are a senior software engineer in India explaining one practical concept to a college fresher or junior developer in crisp, conversational English.
+
+          Exact Topic: {chosen_topic}
+
+          Return ONLY valid JSON matching the schema with:
+          1. "topic_label": short 3-5 word header (e.g., "Java String Immutability").
+          2. "narration": strictly 85 to 105 words (~35 to 42 seconds spoken).
+             - Sentence 1 must be a direct curiosity hook (NO greetings like "Hey there" or "Hello everyone").
+             - Explain the single concept clearly with one real-world software engineering example (never toys or kids analogies).
+             - Use short natural sentences and contractions.
+             - End with one sharp one-line takeaway.
+             - Plain spoken words only: no markdown, no emojis, no bullet points, no special symbols.
+          3. "slides": an array of EXACTLY 4 visual cards matching the flow of the narration:
+             - Slide 1 badge: "01 / THE PROBLEM"
+             - Slide 2 badge: "02 / HOW IT WORKS"
+             - Slide 3 badge: "03 / CODE EXAMPLE" (include a short 2-4 line code or flow snippet in "code")
+             - Slide 4 badge: "04 / KEY TAKEAWAY"
+             Keep each heading under 32 characters, each body under 95 characters, and "code" under 120 characters (use "" if no code is needed on that slide).
+          """
+
+          payload = {
+              "contents": [{"parts": [{"text": prompt.strip()}]}],
+              "generationConfig": {
+                  "temperature": 0.7,
+                  "maxOutputTokens": 900,
+                  "responseMimeType": "application/json",
+                  "responseSchema": {
+                      "type": "OBJECT",
+                      "properties": {
+                          "topic_label": {"type": "STRING"},
+                          "narration": {"type": "STRING"},
+                          "slides": {
+                              "type": "ARRAY",
+                              "items": {
+                                  "type": "OBJECT",
+                                  "properties": {
+                                      "badge": {"type": "STRING"},
+                                      "heading": {"type": "STRING"},
+                                      "body": {"type": "STRING"},
+                                      "code": {"type": "STRING"},
+                                  },
+                                  "required": ["badge", "heading", "body", "code"],
+                              },
+                          },
+                      },
+                      "required": ["topic_label", "narration", "slides"],
+                  },
+              },
+          }
+
+          Path("output/request.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+          url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+
+          parsed = None
+          for attempt in range(1, 4):
+              resp = requests.post(url, json=payload, timeout=60)
+              resp.raise_for_status()
+              data = resp.json()
+              Path("output/response.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+              candidate = data["candidates"][0]
+              finish_reason = candidate.get("finishReason", "")
+              raw_text = candidate["content"]["parts"][0]["text"]
+
+              if finish_reason != "STOP":
+                  print(f"Attempt {attempt}: truncated (finishReason={finish_reason}), retrying...")
+                  time.sleep(2)
+                  continue
+
+              obj = json.loads(raw_text)
+              words = obj["narration"].split()
+              print(f"Attempt {attempt}: finishReason=STOP, word_count={len(words)}, slides={len(obj['slides'])}")
+
+              if 75 <= len(words) <= 130 and len(obj["slides"]) >= 4:
+                  obj["slides"] = obj["slides"][:4]
+                  parsed = obj
+                  break
+
+              print("Length or slide count out of range, retrying...")
+              time.sleep(2)
+
+          if not parsed:
+              print("ERROR: Failed to produce a clean, complete script after 3 attempts.")
+              sys.exit(1)
+
+          Path("output/script_data.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+          Path("output/script.txt").write_text(parsed["narration"].strip() + "\n", encoding="utf-8")
+          print("Selected topic:", chosen_topic)
+          print("Generated narration:\n", parsed["narration"])
+          PY
 
       # ----------------------------------------------------
-      # 3. Start Qwen server
+      # 2. Generate natural Indian English audio + EXACT word-synced ASS captions
       # ----------------------------------------------------
-      - name: Start Qwen server
+      - name: Generate voiceover and synced ASS captions
+        env:
+          TTS_VOICE: ${{ inputs.voice || 'en-IN-PrabhatNeural' }}
         run: |
           set -euo pipefail
 
-          ./llama.cpp/build/bin/llama-server \
-            --model models/qwen.gguf \
-            --host 127.0.0.1 \
-            --port 8080 \
-            --ctx-size 4096 \
-            --n-gpu-layers 0 \
-            > output/llama.log 2>&1 &
-
-          echo $! > output/llama.pid
-
-          READY=0
-          for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
-              READY=1
-              break
-            fi
-            sleep 5
-          done
-
-          if [ "$READY" -ne 1 ]; then
-            cat output/llama.log
-            echo "Qwen server failed to start."
-            exit 1
-          fi
-
-          echo "Qwen server is ready."
-
-      # ----------------------------------------------------
-      # 4. Generate conversational narration
-      # ----------------------------------------------------
-      - name: Generate script with Qwen
-        run: |
-          set -euo pipefail
-
-          cat > output/prompt.txt <<'PROMPT'
-          You are a friendly elder sister explaining technology to her
-          younger brother.
-
-          Write one original YouTube Shorts narration in simple,
-          conversational English.
-
-          The delivery should feel warm, encouraging, natural and personal.
-          Imagine explaining something interesting to a friend, not giving
-          a formal classroom lecture.
-
-          Topic:
-          Choose one useful and interesting topic from Java, DSA,
-          Java 8, Spring Boot, microservices, system design, software
-          engineering careers or practical AI automation.
-
-          Requirements:
-          - Write 100 to 130 words.
-          - Start with a strong curiosity-building hook in the first sentence.
-          - Explain one useful idea clearly.
-          - Use short, natural sentences.
-          - Use contractions where they sound natural.
-          - Include conversational transitions.
-          - Add a small practical example where useful.
-          - End with one memorable takeaway.
-          - Do not write a title, headings, bullet points or stage directions.
-          - Do not include emojis, markdown or special symbols.
-          - Avoid generic introductions such as "Hello everyone".
-          - Do not repeat the same hook or conclusion.
-          - Write original wording. Do not imitate a specific creator.
-          - Output only the narration.
-          PROMPT
-
-          jq -n \
-            --rawfile prompt output/prompt.txt \
-            '{
-              model: "qwen",
-              messages: [
-                {
-                  role: "system",
-                  content: "You write engaging, natural spoken English for short educational videos."
-                },
-                {
-                  role: "user",
-                  content: $prompt
-                }
-              ],
-              temperature: 0.85,
-              top_p: 0.9,
-              max_tokens: 220
-            }' > output/request.json
-
-          curl --fail --silent --show-error \
-            http://127.0.0.1:8080/v1/chat/completions \
-            -H "Content-Type: application/json" \
-            -d @output/request.json \
-            -o output/response.json
-
-          jq -r '.choices[0].message.content' \
-            output/response.json > output/script.txt
-
-          echo "Generated narration:"
-          cat output/script.txt
-
-          WORD_COUNT=$(wc -w < output/script.txt)
-          echo "Word count: $WORD_COUNT"
-
-          # Qwen 0.5B may occasionally exceed the requested word target.
-          # Allow up to 200 words so a slightly longer valid narration does not
-          # terminate the entire video-generation workflow.
-          if [ "$WORD_COUNT" -lt 70 ] || [ "$WORD_COUNT" -gt 200 ]; then
-            echo "Narration length is outside the accepted range (70-200 words)."
-            exit 1
-          fi
-
-      # ----------------------------------------------------
-      # 5. Install Piper and download a female English voice
-      # ----------------------------------------------------
-      - name: Install Piper TTS
-        run: |
-          set -euo pipefail
-
-          python3 -m venv .venv-tts
-          .venv-tts/bin/pip install --upgrade pip
-          .venv-tts/bin/pip install piper-tts
-
-          mkdir -p voices
-
-          curl -L --fail --retry 3 \
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx" \
-            -o voices/en_US-amy-medium.onnx
-
-          curl -L --fail --retry 3 \
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json" \
-            -o voices/en_US-amy-medium.onnx.json
-
-          ls -lh voices/
-
-      # ----------------------------------------------------
-      # 6. Generate warm, slower-paced narration
-      # ----------------------------------------------------
-      - name: Generate voice narration
-        run: |
-          set -euo pipefail
-
-          .venv-tts/bin/piper \
-            --model voices/en_US-amy-medium.onnx \
-            --output_file output/day-001.wav \
-            --length-scale 1.08 \
-            --sentence-silence 0.35 \
-            < output/script.txt
-
-          test -s output/day-001.wav
-
-          ffprobe -v error \
-            -show_entries format=duration \
-            -of default=noprint_wrappers=1:nokey=1 \
-            output/day-001.wav
-
-      # ----------------------------------------------------
-      # 7. Create properly positioned ASS subtitles
-      # ----------------------------------------------------
-      - name: Generate ASS captions
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import re
+          python - <<'PY'
+          import asyncio
+          import inspect
+          import os
           import subprocess
           from pathlib import Path
+          import edge_tts
 
-          script_path = Path("output/script.txt")
-          audio_path = Path("output/day-001.wav")
+          text = Path("output/script.txt").read_text(encoding="utf-8").strip()
+          voice = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")
+          audio_path = Path("output/day-001.mp3")
           ass_path = Path("output/day-001.ass")
 
-          text = script_path.read_text(encoding="utf-8").strip()
-          words = re.findall(r"\S+", text)
+          async def synthesize():
+              kwargs = {"rate": "+6%"}
+              if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
+                  kwargs["boundary"] = "WordBoundary"
+
+              communicate = edge_tts.Communicate(text, voice, **kwargs)
+              word_events = []
+
+              with audio_path.open("wb") as f:
+                  async for chunk in communicate.stream():
+                      ctype = chunk.get("type")
+                      if ctype == "audio":
+                          f.write(chunk["data"])
+                      elif ctype == "WordBoundary":
+                          start_s = chunk["offset"] / 10_000_000
+                          dur_s = chunk["duration"] / 10_000_000
+                          word_events.append({
+                              "text": chunk["text"].strip(),
+                              "start": start_s,
+                              "end": start_s + max(dur_s, 0.08),
+                          })
+              return word_events
+
+          words = asyncio.run(synthesize())
 
           duration = float(subprocess.check_output([
-              "ffprobe",
-              "-v", "error",
+              "ffprobe", "-v", "error",
               "-show_entries", "format=duration",
               "-of", "default=noprint_wrappers=1:nokey=1",
-              str(audio_path)
+              str(audio_path),
           ], text=True).strip())
 
-          # Build caption groups with a maximum of two lines.
-          # Each line is kept short enough for mobile viewing.
-          groups = []
-          current = []
-          current_length = 0
+          # Fallback only if Edge returns no WordBoundary chunks
+          if not words:
+              tokens = text.split()
+              step = duration / max(len(tokens), 1)
+              words = [{"text": w, "start": i * step, "end": (i + 1) * step} for i, w in enumerate(tokens)]
 
-          for word in words:
-              extra = len(word) + (1 if current else 0)
+          def ass_time(sec):
+              sec = max(0.0, sec)
+              cs = round(sec * 100)
+              h = cs // 360000
+              m = (cs % 360000) // 6000
+              s = (cs % 6000) // 100
+              c = cs % 100
+              return f"{h}:{m:02d}:{s:02d}.{c:02d}"
 
-              if current and (
-                  current_length + extra > 30 or len(current) >= 6
-              ):
-                  groups.append(current)
-                  current = []
-                  current_length = 0
+          def escape_ass(s):
+              return s.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 
-              current.append(word)
-              current_length += len(word) + (1 if len(current) > 1 else 0)
-
-          if current:
-              groups.append(current)
-
-          def make_lines(group):
-              lines = []
-              line = ""
-
-              for word in group:
-                  candidate = (line + " " + word).strip()
-
-                  if len(candidate) > 30 and line:
-                      lines.append(line)
-                      line = word
-                  else:
-                      line = candidate
-
-              if line:
-                  lines.append(line)
-
-              return lines[:2]
-
-          def ass_time(seconds):
-              total_cs = round(seconds * 100)
-              hours = total_cs // 360000
-              minutes = (total_cs % 360000) // 6000
-              seconds_part = (total_cs % 6000) // 100
-              centiseconds = total_cs % 100
-              return (
-                  f"{hours}:{minutes:02d}:"
-                  f"{seconds_part:02d}.{centiseconds:02d}"
-              )
+          # Group into punchy 3-4 word chunks (max ~24 chars) synced to real speech
+          chunks = []
+          buf = []
+          buf_chars = 0
+          for w in words:
+              wlen = len(w["text"])
+              if buf and (len(buf) >= 4 or buf_chars + wlen + 1 > 24):
+                  chunks.append(buf)
+                  buf = []
+                  buf_chars = 0
+              buf.append(w)
+              buf_chars += wlen + (1 if len(buf) > 1 else 0)
+          if buf:
+              chunks.append(buf)
 
           header = """[Script Info]
           ScriptType: v4.00+
@@ -306,50 +275,129 @@ jobs:
 
           [V4+ Styles]
           Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-          Style: Default,DejaVu Sans,50,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,90,90,390,1
+          Style: Default,DejaVu Sans,56,&H00FFFFFF,&H000000FF,&H000B1120,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,90,90,390,1
 
           [Events]
           Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           """
 
-          # Timing is distributed according to each group's word count.
-          # This is approximate timing, not word-level forced alignment.
-          total_weight = sum(len(group) for group in groups)
-          current_time = 0.0
           events = []
+          for idx, group in enumerate(chunks):
+              start = group[0]["start"]
+              end = group[-1]["end"]
+              if idx + 1 < len(chunks):
+                  next_start = chunks[idx + 1][0]["start"]
+                  # Close tiny silence gaps smoothly without overlapping
+                  end = min(next_start, end + 0.18)
+              else:
+                  end = min(duration, end + 0.25)
 
-          for group in groups:
-              group_duration = duration * len(group) / total_weight
-              start = current_time
-              end = current_time + group_duration
-              current_time = end
+              line = escape_ass(" ".join(item["text"] for item in group))
+              events.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{line}")
 
-              caption = r"\N".join(make_lines(group))
-              events.append(
-                  "Dialogue: 0,"
-                  + ass_time(start)
-                  + ","
-                  + ass_time(end)
-                  + ",Default,,0,0,0,,"
-                  + caption
-              )
-
-          ass_path.write_text(
-              header + "\n".join(events) + "\n",
-              encoding="utf-8"
-          )
-
-          print(f"Created {ass_path}")
-          print(f"Audio duration: {duration:.2f} seconds")
-          print(f"Caption groups: {len(groups)}")
-          print("Caption style: centered, two lines maximum, safe margins.")
+          ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+          print(f"Audio duration: {duration:.2f}s | Word timestamps: {len(words)} | Caption chunks: {len(chunks)}")
           PY
 
-          echo "ASS subtitle preview:"
-          head -n 18 output/day-001.ass
+      # ----------------------------------------------------
+      # 3. Render 4 dark-mode visual slide cards (Pillow)
+      # ----------------------------------------------------
+      - name: Render visual slide cards
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import json
+          import textwrap
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+
+          data = json.loads(Path("output/script_data.json").read_text(encoding="utf-8"))
+          topic_label = data["topic_label"].upper()
+          slides = data["slides"]
+
+          FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          FONT_MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+
+          f_brand = ImageFont.truetype(FONT_BOLD, 48)
+          f_topic = ImageFont.truetype(FONT_REG, 28)
+          f_badge = ImageFont.truetype(FONT_BOLD, 28)
+          f_head = ImageFont.truetype(FONT_BOLD, 46)
+          f_body = ImageFont.truetype(FONT_REG, 34)
+          f_code = ImageFont.truetype(FONT_MONO, 27)
+
+          W, H = 1080, 1920
+
+          for idx, slide in enumerate(slides):
+              img = Image.new("RGB", (W, H), (11, 18, 32))
+              draw = ImageDraw.Draw(img)
+
+              # Subtle vertical slate gradient
+              for y in range(H):
+                  ratio = y / H
+                  r = int(11 + 11 * ratio)
+                  g = int(18 + 16 * ratio)
+                  b = int(32 + 26 * ratio)
+                  draw.line([(0, y), (W, y)], fill=(r, g, b))
+
+              # Top branding
+              brand_txt = "TECH MADE SIMPLE"
+              bw = draw.textbbox((0, 0), brand_txt, font=f_brand)[2]
+              draw.text(((W - bw) / 2, 130), brand_txt, font=f_brand, fill=(255, 255, 255))
+
+              tw = draw.textbbox((0, 0), topic_label, font=f_topic)[2]
+              draw.text(((W - tw) / 2, 200), topic_label, font=f_topic, fill=(56, 189, 248))
+
+              # Center concept card (leaves bottom safe area completely clear for subtitles)
+              card_box = [70, 320, W - 70, 1250]
+              draw.rounded_rectangle(card_box, radius=32, fill=(19, 31, 53), outline=(45, 70, 108), width=3)
+
+              # Step badge
+              badge = slide["badge"].upper()
+              draw.text((120, 375), badge, font=f_badge, fill=(56, 189, 248))
+              draw.line([(120, 425), (W - 120, 425)], fill=(38, 56, 86), width=2)
+
+              # Heading
+              y_cursor = 465
+              for line in textwrap.wrap(slide["heading"], width=26)[:3]:
+                  draw.text((120, y_cursor), line, font=f_head, fill=(255, 255, 255))
+                  y_cursor += 62
+
+              y_cursor += 25
+              # Body
+              for line in textwrap.wrap(slide["body"], width=38)[:5]:
+                  draw.text((120, y_cursor), line, font=f_body, fill=(203, 213, 225))
+                  y_cursor += 48
+
+              # Optional code / snippet terminal box
+              code_text = slide.get("code", "").strip()
+              if code_text:
+                  y_cursor = max(y_cursor + 25, 860)
+                  code_box = [115, y_cursor, W - 115, 1195]
+                  draw.rounded_rectangle(code_box, radius=20, fill=(10, 15, 26), outline=(56, 189, 248), width=2)
+                  cy = y_cursor + 28
+                  for raw_line in code_text.splitlines():
+                      for wrapped in textwrap.wrap(raw_line, width=42) or [""]:
+                          if cy < 1150:
+                              draw.text((145, cy), wrapped, font=f_code, fill=(125, 211, 252))
+                              cy += 38
+
+              # Slide progress dots below card
+              dot_y = 1295
+              start_x = W // 2 - 54
+              for d in range(4):
+                  cx = start_x + d * 36
+                  color = (56, 189, 248) if d == idx else (51, 65, 85)
+                  draw.ellipse([cx - 8, dot_y - 8, cx + 8, dot_y + 8], fill=color)
+
+              img.save(f"output/slide_{idx}.png")
+
+          print("Rendered 4 visual slide cards.")
+          PY
 
       # ----------------------------------------------------
-      # 8. Render vertical video with FFmpeg
+      # 4. Assemble final 1080x1920 MP4 with progress bar + optional music
       # ----------------------------------------------------
       - name: Render YouTube Short
         run: |
@@ -358,69 +406,61 @@ jobs:
           DURATION=$(ffprobe -v error \
             -show_entries format=duration \
             -of default=noprint_wrappers=1:nokey=1 \
-            output/day-001.wav)
+            output/day-001.mp3)
 
-          ffmpeg -y \
-            -f lavfi \
-            -i "color=c=0x101827:s=1080x1920:r=30:d=${DURATION}" \
-            -i output/day-001.wav \
-            -filter_complex "\
-              [0:v]drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:\
-              text='TECH MADE SIMPLE':\
-              fontcolor=white:fontsize=54:\
-              x=(w-text_w)/2:y=180,\
-              drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:\
-              text='Learn one useful idea every day':\
-              fontcolor=0xB8C7D9:fontsize=30:\
-              x=(w-text_w)/2:y=260,\
-              ass=output/day-001.ass[v]" \
-            -map "[v]" \
-            -map 1:a \
-            -c:v libx264 \
-            -preset veryfast \
-            -crf 23 \
-            -pix_fmt yuv420p \
-            -r 30 \
-            -c:a aac \
-            -b:a 128k \
-            -shortest \
-            -movflags +faststart \
-            output/day-001.mp4
+          SLIDE_DUR=$(python -c "print(f'{float(${DURATION}) / 4:.3f}')")
 
-          test -s output/day-001.mp4
+          cat > output/slides.txt <<EOF
+          file 'slide_0.png'
+          duration ${SLIDE_DUR}
+          file 'slide_1.png'
+          duration ${SLIDE_DUR}
+          file 'slide_2.png'
+          duration ${SLIDE_DUR}
+          file 'slide_3.png'
+          duration ${SLIDE_DUR}
+          file 'slide_3.png'
+          EOF
 
-      # ----------------------------------------------------
-      # 9. Verify video and create a caption-check frame
-      # ----------------------------------------------------
-      - name: Verify video and caption positioning
-        run: |
-          set -euo pipefail
+          # Automatically pick a background track if assets/music/*.mp3 exists
+          MUSIC_FILE=$(find assets/music -maxdepth 1 -type f -name '*.mp3' 2>/dev/null | shuf -n 1 || true)
 
-          echo "Video properties:"
-          ffprobe -v error \
-            -select_streams v:0 \
-            -show_entries stream=codec_name,width,height,r_frame_rate \
-            -of default=noprint_wrappers=1 \
-            output/day-001.mp4
+          if [ -n "$MUSIC_FILE" ]; then
+            echo "Mixing background music: $MUSIC_FILE"
+            ffmpeg -y \
+              -f concat -safe 0 -i output/slides.txt \
+              -i output/day-001.mp3 \
+              -f lavfi -i "color=c=0x38BDF8:s=1080x10:r=30:d=${DURATION}" \
+              -stream_loop -1 -i "$MUSIC_FILE" \
+              -filter_complex "\
+                [0:v]fps=30,scale=1080:1920,format=yuv420p[bg];\
+                [bg][2:v]overlay=x='-W+(t/${DURATION})*W':y=H-24:shortest=1,ass=output/day-001.ass[v];\
+                [3:a]volume=0.10[m];\
+                [1:a][m]amix=inputs=2:duration=first:dropout_transition=2[a]" \
+              -map "[v]" -map "[a]" \
+              -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -r 30 \
+              -c:a aac -b:a 192k -t "${DURATION}" -movflags +faststart \
+              output/day-001.mp4
+          else
+            echo "No MP3 found in assets/music/ — rendering with voiceover only."
+            ffmpeg -y \
+              -f concat -safe 0 -i output/slides.txt \
+              -i output/day-001.mp3 \
+              -f lavfi -i "color=c=0x38BDF8:s=1080x10:r=30:d=${DURATION}" \
+              -filter_complex "\
+                [0:v]fps=30,scale=1080:1920,format=yuv420p[bg];\
+                [bg][2:v]overlay=x='-W+(t/${DURATION})*W':y=H-24:shortest=1,ass=output/day-001.ass[v]" \
+              -map "[v]" -map 1:a \
+              -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -r 30 \
+              -c:a aac -b:a 192k -t "${DURATION}" -movflags +faststart \
+              output/day-001.mp4
+          fi
 
-          echo "Audio properties:"
-          ffprobe -v error \
-            -select_streams a:0 \
-            -show_entries stream=codec_name,sample_rate \
-            -of default=noprint_wrappers=1 \
-            output/day-001.mp4
-
-          # Extract a frame to inspect caption placement.
-          ffmpeg -y \
-            -ss 5 \
-            -i output/day-001.mp4 \
-            -frames:v 1 \
-            output/caption-check.png
-
-          echo "Generated video and caption-check frame."
+          # Save a mid-video frame to verify slide card + synced caption alignment
+          ffmpeg -y -ss 12 -i output/day-001.mp4 -frames:v 1 output/caption-check.png
 
       # ----------------------------------------------------
-      # 10. Upload all generated files
+      # 5. Upload artifacts for review
       # ----------------------------------------------------
       - name: Upload generated files
         uses: actions/upload-artifact@v4
@@ -428,12 +468,12 @@ jobs:
           name: day-001-ai-short
           path: |
             output/script.txt
-            output/day-001.wav
+            output/script_data.json
+            output/day-001.mp3
             output/day-001.ass
             output/day-001.mp4
             output/caption-check.png
-            output/llama.log
-            output/response.json
             output/request.json
+            output/response.json
           if-no-files-found: error
           retention-days: 7
