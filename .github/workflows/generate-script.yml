@@ -166,8 +166,11 @@ jobs:
           WORD_COUNT=$(wc -w < output/script.txt)
           echo "Word count: $WORD_COUNT"
 
-          if [ "$WORD_COUNT" -lt 70 ] || [ "$WORD_COUNT" -gt 170 ]; then
-            echo "Narration length is outside the accepted range."
+          # Qwen 0.5B may occasionally exceed the requested word target.
+          # Allow up to 200 words so a slightly longer valid narration does not
+          # terminate the entire video-generation workflow.
+          if [ "$WORD_COUNT" -lt 70 ] || [ "$WORD_COUNT" -gt 200 ]; then
+            echo "Narration length is outside the accepted range (70-200 words)."
             exit 1
           fi
 
