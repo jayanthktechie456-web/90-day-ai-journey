@@ -1,4 +1,4 @@
-name: Generate DSAIN60SECONDS Motion Short (Zero API)
+name: Generate and Upload DSAIN60SECONDS Short
 
 on:
   workflow_dispatch:
@@ -8,6 +8,15 @@ on:
         required: false
         type: string
         default: ""
+      privacy_status:
+        description: "Upload visibility (start with unlisted for testing)"
+        required: true
+        type: choice
+        options:
+          - unlisted
+          - private
+          - public
+        default: unlisted
   schedule:
     - cron: "30 3 * * *" # 09:00 IST
 
@@ -22,11 +31,12 @@ env:
   OLLAMA_MODEL: qwen2.5:3b
   PYTHONUNBUFFERED: "1"
   TTS_VOICE: en-IN-PrabhatNeural
+  YOUTUBE_PRIVACY_STATUS: ${{ inputs.privacy_status || 'unlisted' }}
 
 jobs:
-  generate:
+  generate-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install FFmpeg and fonts
@@ -39,7 +49,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests edge-tts pillow
+          pip install requests edge-tts pillow google-api-python-client google-auth-httplib2 google-auth-oauthlib
       - name: Prepare output
         run: mkdir -p output
       - name: Start local Ollama and pull open model
@@ -79,7 +89,8 @@ jobs:
             -of default=noprint_wrappers=1:nokey=1 output/DSAIN60SECONDS-final.mp4
           ffmpeg -y -hide_banner -loglevel error -ss 5 \
             -i output/DSAIN60SECONDS-final.mp4 -frames:v 1 output/preview.png
-      - name: Upload generated Short for manual review
+      - name: Preserve generated video for review
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: dsain60seconds-motion-short-${{ github.run_number }}
@@ -92,5 +103,11 @@ jobs:
             output/voice.mp3
             output/timing.json
             output/ollama.log
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
+      - name: Upload Short to YouTube
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python scripts/upload_youtube.py
