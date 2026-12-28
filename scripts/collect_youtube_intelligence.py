@@ -42,34 +42,112 @@ def clients():
     )
 
 
-def query_channel_analytics(analytics):
+def list_recent_upload_ids(youtube, limit=200):
+    channel_response = youtube.channels().list(
+        part="contentDetails",
+        mine=True,
+        maxResults=1,
+    ).execute()
+    items = channel_response.get("items", [])
+    if not items:
+        raise RuntimeError("No YouTube channel was returned for the authorized Google account.")
+
+    uploads_playlist = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    video_ids = []
+    page_token = None
+    while len(video_ids) < limit:
+        page = youtube.playlistItems().list(
+            part="contentDetails",
+            playlistId=uploads_playlist,
+            maxResults=min(50, limit - len(video_ids)),
+            pageToken=page_token,
+        ).execute()
+        video_ids.extend(
+            item["contentDetails"]["videoId"]
+            for item in page.get("items", [])
+            if item.get("contentDetails", {}).get("videoId")
+        )
+        page_token = page.get("nextPageToken")
+        if not page_token:
+            break
+    return video_ids
+
+
+def query_channel_analytics(youtube, analytics):
     # Analytics data can lag; use yesterday as the end date.
     end = date.today() - timedelta(days=1)
     start = end - timedelta(days=27)
-    metrics = (
-        "views,engagedViews,estimatedMinutesWatched,averageViewDuration,"
-        "averageViewPercentage,subscribersGained,likes,comments,shares"
-    )
-    response = analytics.reports().query(
+    video_ids = list_recent_upload_ids(youtube)
+    if not video_ids:
+        return {
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
+            "headers": [],
+            "videos": [],
+        }
+
+    # creatorContentType is a playback-detail dimension. Multiple video IDs
+    # in the filter allow video to be included as a report dimension.
+    playback = analytics.reports().query(
         ids="channel==MINE",
         startDate=start.isoformat(),
         endDate=end.isoformat(),
-        dimensions="video",
-        filters="creatorContentType==SHORTS",
-        metrics=metrics,
+        dimensions="video,creatorContentType",
+        filters=f"video=={','.join(video_ids)}",
+        metrics=(
+            "views,engagedViews,estimatedMinutesWatched,"
+            "averageViewDuration,averageViewPercentage"
+        ),
         sort="-engagedViews",
         maxResults=200,
     ).execute()
 
-    headers = [h["name"] for h in response.get("columnHeaders", [])]
-    rows = [dict(zip(headers, row)) for row in response.get("rows", [])]
+    playback_headers = [h["name"] for h in playback.get("columnHeaders", [])]
+    playback_rows = []
+    for values in playback.get("rows", []):
+        row = dict(zip(playback_headers, values))
+        if row.get("creatorContentType") == "SHORTS":
+            playback_rows.append(row)
+    short_ids = [str(row["video"]) for row in playback_rows if row.get("video")]
+
+    if not short_ids:
+        return {
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
+            "headers": playback_headers,
+            "videos": [],
+        }
+
+    basic = analytics.reports().query(
+        ids="channel==MINE",
+        startDate=start.isoformat(),
+        endDate=end.isoformat(),
+        dimensions="video",
+        filters=f"video=={','.join(short_ids)}",
+        metrics="comments,likes,shares,subscribersGained,subscribersLost",
+        sort="-subscribersGained",
+        maxResults=200,
+    ).execute()
+
+    basic_headers = [h["name"] for h in basic.get("columnHeaders", [])]
+    basic_by_video = {
+        str(row[0]): dict(zip(basic_headers, row))
+        for row in basic.get("rows", [])
+    }
+
+    merged = []
+    for row in playback_rows:
+        video_id = str(row.get("video", ""))
+        if video_id:
+            merged.append({**row, **basic_by_video.get(video_id, {})})
+
+    headers = list(dict.fromkeys(playback_headers + basic_headers))
     return {
         "period_start": start.isoformat(),
         "period_end": end.isoformat(),
         "headers": headers,
-        "videos": rows,
+        "videos": merged,
     }
-
 
 def search_competitors(youtube):
     # Public search results only. These are discovery queries, not an exhaustive
@@ -218,7 +296,7 @@ def topic_recommendations(topics, competitors):
 def main():
     youtube, analytics = clients()
     print("Collecting first-party YouTube Analytics...")
-    own = query_channel_analytics(analytics)
+    own = query_channel_analytics(youtube, analytics)
     print(f"Retrieved analytics rows: {len(own['videos'])}")
 
     print("Researching public short-form competitors...")
