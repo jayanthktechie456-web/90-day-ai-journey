@@ -271,7 +271,7 @@ def parse_duration(value):
     return hours * 3600 + minutes * 60 + seconds
 
 
-def topic_recommendations(topics, competitors):
+def topic_recommendations(topics, competitors, own_videos):
     stop = {
         "the", "and", "for", "with", "from", "how", "why", "what", "when",
         "your", "this", "that", "into", "versus", "using", "explained",
@@ -296,6 +296,19 @@ def topic_recommendations(topics, competitors):
                     len(overlap) / max(1, len(topic_words))
                 )
                 matched.append(video["title"])
+
+        # First-party performance is weighted more heavily once the channel
+        # has enough engaged views to provide a meaningful signal.
+        for video in own_videos:
+            overlap = topic_words & words(video.get("title", ""))
+            engaged = float(video.get("engagedViews", 0) or 0)
+            retention = float(video.get("averageViewPercentage", 0) or 0)
+            if overlap and engaged >= 50:
+                own_signal = min(engaged, 100000) * min(retention, 200) / 100
+                score += own_signal * 3 * (
+                    len(overlap) / max(1, len(topic_words))
+                )
+                matched.append(f"Your channel: {video['title']}")
         scored.append({
             "topic": topic,
             "research_score": round(score, 2),
@@ -316,7 +329,7 @@ def main():
     print(f"Retrieved public competitor candidates: {len(competitors)}")
 
     topics = json.loads(Path("config/topics.json").read_text(encoding="utf-8"))
-    recommendations = topic_recommendations(topics, competitors)
+    recommendations = topic_recommendations(topics, competitors, own["videos"])
     own_sorted = sorted(
         own["videos"],
         key=lambda x: float(x.get("averageViewPercentage", 0) or 0),
