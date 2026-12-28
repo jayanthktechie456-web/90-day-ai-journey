@@ -98,7 +98,6 @@ def query_channel_analytics(youtube, analytics):
             "views,engagedViews,estimatedMinutesWatched,"
             "averageViewDuration,averageViewPercentage"
         ),
-        sort="-engagedViews",
         maxResults=200,
     ).execute()
 
@@ -125,7 +124,6 @@ def query_channel_analytics(youtube, analytics):
         dimensions="video",
         filters=f"video=={','.join(short_ids)}",
         metrics="comments,likes,shares,subscribersGained,subscribersLost",
-        sort="-subscribersGained",
         maxResults=200,
     ).execute()
 
