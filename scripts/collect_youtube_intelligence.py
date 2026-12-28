@@ -145,6 +145,29 @@ def search_competitors(youtube):
                 "views_per_day": round(views / age_days, 1),
             })
 
+    channel_ids = sorted({v["channel_id"] for v in enriched if v.get("channel_id")})
+    channel_subscribers = {}
+    for offset in range(0, len(channel_ids), 50):
+        batch_ids = channel_ids[offset:offset + 50]
+        channel_response = youtube.channels().list(
+            part="statistics",
+            id=",".join(batch_ids),
+            maxResults=50,
+        ).execute()
+        for channel in channel_response.get("items", []):
+            stats = channel.get("statistics", {})
+            channel_subscribers[channel["id"]] = (
+                None if stats.get("hiddenSubscriberCount")
+                else int(stats.get("subscriberCount", 0))
+            )
+
+    for video in enriched:
+        subs = channel_subscribers.get(video.get("channel_id"))
+        video["channel_subscribers"] = subs
+        video["views_to_subscriber_ratio"] = (
+            round(video["views"] / max(subs, 1), 2) if subs else None
+        )
+
     enriched.sort(key=lambda x: x["views_per_day"], reverse=True)
     return enriched[:50]
 
