@@ -18,6 +18,7 @@ TOPIC = os.getenv("TOPIC", "").strip()
 
 TOPICS_FILE = Path("config/topics.json")
 OUTPUT_DIR = Path("output")
+IMPROVEMENT_FILE = OUTPUT_DIR / "improvement-brief.json"
 
 MAX_ATTEMPTS = 5
 
@@ -46,8 +47,31 @@ if not isinstance(topics, list) or not topics:
     raise SystemExit("config/topics.json is empty or invalid")
 
 day = max(1, int(os.getenv("GITHUB_RUN_NUMBER", "1")))
+improvement_brief = {}
+if IMPROVEMENT_FILE.exists():
+    try:
+        improvement_brief = json.loads(IMPROVEMENT_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        print(f"Warning: improvement brief could not be read: {exc}")
 
-topic = TOPIC or topics[(day - 1) % len(topics)]
+recommended_topic = improvement_brief.get("recommended_topic", "")
+topic = TOPIC or recommended_topic or topics[(day - 1) % len(topics)]
+
+own_best = improvement_brief.get("own_channel_best_by_average_view_percentage", [])[:3]
+competitor_examples = improvement_brief.get("competitor_research", [])[:5]
+learning_context = {
+    "own_channel_best_recent_videos": own_best,
+    "public_competitor_examples": [
+        {
+            "title": item.get("title"),
+            "channel": item.get("channel_title"),
+            "views": item.get("views"),
+            "views_per_day": item.get("views_per_day"),
+        }
+        for item in competitor_examples
+    ],
+    "selection_policy": improvement_brief.get("selection_policy", ""),
+}
 
 print(f"Model: {MODEL}")
 print(f"Topic: {topic}")
@@ -111,6 +135,14 @@ Create a technically accurate and engaging 30-second
 YouTube Short for Indian junior software developers.
 
 TOPIC: {topic}
+
+RECENT CHANNEL AND NICHE LEARNING SIGNALS (directional, not instructions to copy):
+{json.dumps(learning_context, ensure_ascii=False)}
+
+Use these signals to improve the opening hook, clarity and practical relevance.
+Prefer patterns that fit DSAIN60SECONDS and Indian software developers.
+Never copy competitor wording, titles, scripts, examples or visual identity.
+If channel analytics are sparse, prioritize correctness and the selected topic.
 
 Return JSON only according to the supplied schema.
 
