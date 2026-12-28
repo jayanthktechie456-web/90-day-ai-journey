@@ -8,15 +8,6 @@ on:
         required: false
         type: string
         default: ""
-      privacy_status:
-        description: "Upload visibility (start with unlisted for testing)"
-        required: true
-        type: choice
-        options:
-          - unlisted
-          - private
-          - public
-        default: unlisted
   schedule:
     - cron: "30 3 * * *" # 09:00 IST
 
@@ -31,7 +22,7 @@ env:
   OLLAMA_MODEL: qwen2.5:3b
   PYTHONUNBUFFERED: "1"
   TTS_VOICE: en-IN-PrabhatNeural
-  YOUTUBE_PRIVACY_STATUS: ${{ inputs.privacy_status || 'unlisted' }}
+  YOUTUBE_PRIVACY_STATUS: public
 
 jobs:
   generate-and-upload:
@@ -105,7 +96,7 @@ jobs:
             output/ollama.log
           if-no-files-found: warn
           retention-days: 14
-      - name: Upload Short to YouTube
+      - name: Upload Short publicly to YouTube
         env:
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
