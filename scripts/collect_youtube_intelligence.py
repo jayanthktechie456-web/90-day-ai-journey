@@ -132,12 +132,26 @@ def query_channel_analytics(youtube, analytics):
         str(row[0]): dict(zip(basic_headers, row))
         for row in basic.get("rows", [])
     }
+    own_video_metadata = youtube.videos().list(
+        part="snippet",
+        id=",".join(short_ids[:50]),
+        maxResults=50,
+    ).execute()
+    own_titles = {
+        item["id"]: item.get("snippet", {}).get("title", "")
+        for item in own_video_metadata.get("items", [])
+    }
 
     merged = []
     for row in playback_rows:
         video_id = str(row.get("video", ""))
         if video_id:
-            merged.append({**row, **basic_by_video.get(video_id, {})})
+            merged.append({
+                **row,
+                **basic_by_video.get(video_id, {}),
+                "title": own_titles.get(video_id, ""),
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+            })
 
     headers = list(dict.fromkeys(playback_headers + basic_headers))
     return {
