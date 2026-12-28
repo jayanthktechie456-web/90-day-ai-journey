@@ -90,35 +90,62 @@ def upload_video(youtube, metadata):
     return response["id"]
 
 
+def verify_public_video(youtube, video_id):
+    response = youtube.videos().list(
+        part="status",
+        id=video_id,
+    ).execute()
+    items = response.get("items", [])
+    if not items:
+        raise RuntimeError(
+            f"Upload returned video ID {video_id}, but YouTube could not verify it."
+        )
+
+    actual_status = items[0].get("status", {}).get("privacyStatus")
+    if actual_status != "public":
+        raise RuntimeError(
+            f"Video {video_id} was uploaded but is not public "
+            f"(actual privacy status: {actual_status!r})."
+        )
+    return actual_status
+
+
 def main():
     if not VIDEO_FILE.is_file() or VIDEO_FILE.stat().st_size == 0:
         raise RuntimeError(f"Generated video not found or empty: {VIDEO_FILE}")
     if not DATA_FILE.is_file():
         raise RuntimeError(f"Video metadata file not found: {DATA_FILE}")
 
-    privacy = os.getenv("YOUTUBE_PRIVACY_STATUS", "unlisted").strip().lower()
-    if privacy not in {"private", "unlisted", "public"}:
-        raise RuntimeError("YOUTUBE_PRIVACY_STATUS must be private, unlisted or public")
+    # This pipeline is intentionally public-by-default. Test uploads should use
+    # a separate workflow/repository configuration, not silently change this.
+    privacy = os.getenv("YOUTUBE_PRIVACY_STATUS", "public").strip().lower()
+    if privacy != "public":
+        raise RuntimeError(
+            "This production workflow only permits public uploads. "
+            "Use a separate test workflow for private or unlisted uploads."
+        )
 
     data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
     youtube = build_youtube_client()
     metadata = build_metadata(data, privacy)
 
     print(f"Uploading: {VIDEO_FILE}")
-    print(f"Privacy: {privacy}")
+    print("Requested privacy: public")
     video_id = upload_video(youtube, metadata)
     video_url = f"https://www.youtube.com/watch?v={video_id}"
 
+    actual_status = verify_public_video(youtube, video_id)
     result = {
         "video_id": video_id,
         "video_url": video_url,
-        "privacy_status": privacy,
+        "privacy_status": actual_status,
         "title": metadata["snippet"]["title"],
+        "verified": True,
     }
     Path("output/youtube-upload.json").write_text(
         json.dumps(result, indent=2), encoding="utf-8"
     )
-    print(f"UPLOAD_SUCCESS: {video_url}")
+    print(f"UPLOAD_SUCCESS_PUBLIC: {video_url}")
 
 
 if __name__ == "__main__":
