@@ -53,6 +53,12 @@ jobs:
           done
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
           ollama pull "$OLLAMA_MODEL"
+      - name: Collect channel analytics and competitor research
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python scripts/collect_youtube_intelligence.py
       - name: Generate and validate script with JSON schema
         env:
           TOPIC: ${{ inputs.topic }}
@@ -93,6 +99,8 @@ jobs:
             output/captions.ass
             output/voice.mp3
             output/timing.json
+            output/youtube-intelligence.json
+            output/improvement-brief.json
             output/ollama.log
           if-no-files-found: warn
           retention-days: 14
