@@ -1,6 +1,11 @@
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+# Upload + read-only channel/analytics access. No permission to edit or delete videos.
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/yt-analytics.readonly",
+]
 
 flow = InstalledAppFlow.from_client_secrets_file(
     "client_secret.json",
@@ -23,4 +28,4 @@ print("\nCopy these values into GitHub repository Actions secrets:")
 print(f"YOUTUBE_CLIENT_ID={credentials.client_id}")
 print(f"YOUTUBE_CLIENT_SECRET={credentials.client_secret}")
 print(f"YOUTUBE_REFRESH_TOKEN={credentials.refresh_token}")
-print("\nDo not commit client_secret.json or these values to Git.")
+print("\nThe refresh token is sensitive. Do not commit it or client_secret.json.")
