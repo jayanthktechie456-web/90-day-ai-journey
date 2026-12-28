@@ -47,7 +47,7 @@ def query_channel_analytics(analytics):
     end = date.today() - timedelta(days=1)
     start = end - timedelta(days=27)
     metrics = (
-        "views,estimatedMinutesWatched,averageViewDuration,"
+        "views,engagedViews,estimatedMinutesWatched,averageViewDuration,"
         "averageViewPercentage,subscribersGained,likes,comments,shares"
     )
     response = analytics.reports().query(
@@ -55,8 +55,9 @@ def query_channel_analytics(analytics):
         startDate=start.isoformat(),
         endDate=end.isoformat(),
         dimensions="video",
+        filters="creatorContentType==SHORTS",
         metrics=metrics,
-        sort="-views",
+        sort="-engagedViews",
         maxResults=200,
     ).execute()
 
